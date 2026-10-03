@@ -19,7 +19,7 @@ interface TicketCountPayload {
     name: string;
     availableQuantity: number;
     totalQuantity: number;
-    price: unknown;
+    price: number;
   }>;
   timestamp: string;
 }
@@ -39,7 +39,7 @@ async function buildPayload(): Promise<TicketCountPayload | null> {
       name: tt.name,
       availableQuantity: tt.availableQuantity,
       totalQuantity: tt.totalQuantity,
-      price: tt.price,
+      price: Number(tt.price),
     })),
     timestamp: new Date().toISOString(),
   };
@@ -82,7 +82,14 @@ export async function emitCurrentCountsToSocket(socket: Socket): Promise<void> {
   }
 }
 
+// The sessionId is the only credential for paying/releasing a hold, so it must
+// never be broadcast. Each socket joins a private room for its own session
+// (see server.ts) and expiry notices are delivered only to that room.
+export function sessionRoom(sessionId: string): string {
+  return `session:${sessionId}`;
+}
+
 export function broadcastHoldExpired(holdId: string, sessionId: string): void {
   if (!io) return;
-  io.emit('hold_expired', { holdId, sessionId, timestamp: new Date().toISOString() });
+  io.to(sessionRoom(sessionId)).emit('hold_expired', { holdId, timestamp: new Date().toISOString() });
 }

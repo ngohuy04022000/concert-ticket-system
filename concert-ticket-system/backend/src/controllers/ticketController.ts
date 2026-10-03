@@ -19,20 +19,20 @@ import { HoldNotFoundError, NotFoundError, ValidationError } from '../utils/AppE
 
 export const holdTicketSchema = z.object({
   ticketTypeId: z.string().uuid('ticketTypeId phải là UUID hợp lệ'),
-  sessionId: z.string().min(1, 'sessionId là bắt buộc'),
+  sessionId: z.string().min(1, 'sessionId là bắt buộc').max(128),
   quantity: z.number().int().min(1).max(4),
 });
 
 export const paymentSchema = z.object({
   holdId: z.string().uuid('holdId phải là UUID hợp lệ'),
-  sessionId: z.string().min(1, 'sessionId là bắt buộc'),
-  customerName: z.string().min(2, 'Tên phải có ít nhất 2 ký tự').max(100),
-  customerEmail: z.string().email('Email không hợp lệ'),
+  sessionId: z.string().min(1, 'sessionId là bắt buộc').max(128),
+  customerName: z.string().trim().min(2, 'Tên phải có ít nhất 2 ký tự').max(100),
+  customerEmail: z.string().trim().email('Email không hợp lệ').max(254),
 });
 
 export const releaseHoldSchema = z.object({
   holdId: z.string().uuid(),
-  sessionId: z.string().min(1),
+  sessionId: z.string().min(1).max(128),
 });
 
 export async function holdTicketHandler(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -103,11 +103,13 @@ export async function releaseHoldHandler(req: Request, res: Response, next: Next
 export async function getHoldStatusHandler(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { holdId } = req.params;
-    const sessionId = String(req.query.sessionId ?? '');
+    // Prefer the header: query strings end up in access logs. Query kept for
+    // backwards compatibility with older clients.
+    const sessionId = String(req.headers['x-session-id'] ?? req.query.sessionId ?? '');
 
     const hold = await findHoldById(holdId);
 
-    if (!hold || hold.sessionId !== sessionId) {
+    if (!sessionId || !hold || hold.sessionId !== sessionId) {
       throw new HoldNotFoundError();
     }
 
@@ -185,7 +187,7 @@ export async function getAdminStatsHandler(_req: Request, res: Response, next: N
           price: Number(tt.price),
           totalQuantity: tt.totalQuantity,
           availableQuantity: tt.availableQuantity,
-          soldQuantity: tt.totalQuantity - tt.availableQuantity - tt.holdQuantity,
+          soldQuantity: tt.soldQuantity,
           holdQuantity: tt.holdQuantity,
         })),
       },
@@ -201,8 +203,9 @@ const addSlotsSchema = z.object({
 
 export async function addSlotsHandler(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { id } = req.params;
-    if (!id) throw new ValidationError('id là bắt buộc');
+    const parsedId = z.string().uuid().safeParse(req.params.id);
+    if (!parsedId.success) throw new ValidationError('id phải là UUID hợp lệ');
+    const id = parsedId.data;
     const { additionalSlots } = addSlotsSchema.parse(req.body);
 
     const ticketType = await addTicketTypeSlots(id, additionalSlots);

@@ -4,7 +4,7 @@ import app from './app';
 import { env } from './config/env';
 import { connectDatabase, disconnectDatabase } from './config/database';
 import { connectRedis, disconnectRedis } from './config/redis';
-import { setSocketServer, emitCurrentCountsToSocket } from './services/socketService';
+import { setSocketServer, emitCurrentCountsToSocket, sessionRoom } from './services/socketService';
 import { startHoldCleanupJob, stopHoldCleanupJob } from './services/holdCleanupService';
 import { logger } from './utils/logger';
 
@@ -25,6 +25,13 @@ setSocketServer(io);
 
 io.on('connection', (socket) => {
   logger.debug(`Socket connected: ${socket.id}`);
+
+  // Join the private room for this browser session so hold-expiry notices
+  // reach only their owner.
+  const sessionId = socket.handshake.auth?.sessionId;
+  if (typeof sessionId === 'string' && sessionId.length > 0 && sessionId.length <= 128) {
+    void socket.join(sessionRoom(sessionId));
+  }
 
   // Send current ticket counts only to this new socket (cached for 1s to absorb bursts).
   emitCurrentCountsToSocket(socket).catch((err) =>
@@ -63,7 +70,9 @@ async function gracefulShutdown(signal: string): Promise<void> {
 
   stopHoldCleanupJob();
 
-  server.close(async () => {
+  // io.close() disconnects all sockets and closes the HTTP server; without it
+  // open websocket connections keep server.close() from ever completing.
+  io.close(async () => {
     try {
       await disconnectDatabase();
       await disconnectRedis();
@@ -79,7 +88,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   setTimeout(() => {
     logger.error('Forced shutdown after timeout');
     process.exit(1);
-  }, 10000);
+  }, 10000).unref();
 }
 
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

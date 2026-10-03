@@ -16,6 +16,10 @@ import { logger } from './utils/logger';
 
 const app = express();
 
+// Behind nginx: trust the proxy's X-Forwarded-For so req.ip (used by the rate
+// limiters) is the real client, not the proxy container shared by everyone.
+app.set('trust proxy', env.TRUST_PROXY_HOPS);
+
 // Security middleware
 app.use(helmet());
 app.use(
@@ -23,7 +27,7 @@ app.use(
     origin: env.FRONTEND_URL,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-session-id'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-session-id', 'x-admin-key'],
   }),
 );
 

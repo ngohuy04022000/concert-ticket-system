@@ -1,7 +1,7 @@
 import { useState, useRef } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { BarChart3, Ticket, DollarSign, Lock, RefreshCw, ArrowLeft, TrendingUp, Plus, Check, X } from 'lucide-react';
-import { fetchAdminStats, fetchActiveHolds, addTicketSlots } from '../services/api';
+import { fetchAdminStats, fetchActiveHolds, addTicketSlots, getAdminKey, setAdminKey } from '../services/api';
 import { formatCurrency } from '../utils/format';
 import type { AdminStats, ActiveHold } from '../types';
 
@@ -151,21 +151,70 @@ function AddSlotsRow({
   );
 }
 
+function isUnauthorized(err: unknown): boolean {
+  return (err as { code?: string } | null)?.code === 'UNAUTHORIZED';
+}
+
+function AdminKeyForm({ onSubmit }: { onSubmit: (key: string) => void }) {
+  const [value, setValue] = useState(getAdminKey());
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSubmit(value.trim());
+      }}
+      className="mx-auto mb-8 flex max-w-md flex-col gap-3 rounded-2xl border border-concert-border bg-concert-card p-6"
+    >
+      <div className="flex items-center gap-2 text-white">
+        <Lock size={18} className="text-pink-500" />
+        <span className="font-semibold">Nhập Admin Key</span>
+      </div>
+      <input
+        type="password"
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+        placeholder="x-admin-key"
+        autoComplete="current-password"
+        className="rounded-lg border border-gray-600 bg-gray-900 px-3 py-2 text-sm text-white placeholder-gray-600 focus:border-pink-500 focus:outline-none"
+      />
+      <button
+        type="submit"
+        disabled={!value.trim()}
+        className="rounded-lg bg-pink-600 py-2 text-sm font-semibold text-white hover:bg-pink-500 disabled:opacity-50"
+      >
+        Xác nhận
+      </button>
+    </form>
+  );
+}
+
 export function AdminPage() {
   const queryClient = useQueryClient();
   const [toast, setToast] = useState('');
 
+  const retry = (count: number, err: unknown) => !isUnauthorized(err) && count < 2;
+
   const statsQuery = useQuery<AdminStats>({
     queryKey: ['admin-stats'],
     queryFn: fetchAdminStats,
-    refetchInterval: 5000,
+    refetchInterval: (q) => (isUnauthorized(q.state.error) ? false : 5000),
+    retry,
   });
 
   const holdsQuery = useQuery<ActiveHold[]>({
     queryKey: ['admin-holds'],
     queryFn: fetchActiveHolds,
-    refetchInterval: 5000,
+    refetchInterval: (q) => (isUnauthorized(q.state.error) ? false : 5000),
+    retry,
   });
+
+  const needsKey = isUnauthorized(statsQuery.error) || isUnauthorized(holdsQuery.error);
+
+  const handleKeySubmit = (key: string) => {
+    setAdminKey(key);
+    void queryClient.resetQueries({ queryKey: ['admin-stats'] });
+    void queryClient.resetQueries({ queryKey: ['admin-holds'] });
+  };
 
   const stats = statsQuery.data;
   const holds = holdsQuery.data ?? [];
@@ -209,6 +258,8 @@ export function AdminPage() {
       </header>
 
       <div className="mx-auto max-w-6xl px-4 py-8">
+        {needsKey && <AdminKeyForm onSubmit={handleKeySubmit} />}
+
         {/* Stats Grid */}
         {isLoading ? (
           <div className="grid gap-4 md:grid-cols-4">
@@ -257,9 +308,10 @@ export function AdminPage() {
               <h2 className="mb-4 text-lg font-bold">Chi Tiết Theo Loại Vé</h2>
               <div className="space-y-5">
                 {stats.ticketTypes.map((tt) => {
-                  const soldPct = (tt.soldQuantity / tt.totalQuantity) * 100;
-                  const holdPct = (tt.holdQuantity / tt.totalQuantity) * 100;
-                  const availPct = (tt.availableQuantity / tt.totalQuantity) * 100;
+                  const pct = (n: number) => (tt.totalQuantity > 0 ? (n / tt.totalQuantity) * 100 : 0);
+                  const soldPct = pct(tt.soldQuantity);
+                  const holdPct = pct(tt.holdQuantity);
+                  const availPct = pct(tt.availableQuantity);
                   return (
                     <div key={tt.id}>
                       <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-sm">

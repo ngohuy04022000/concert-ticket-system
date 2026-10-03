@@ -19,17 +19,17 @@ export function startHoldCleanupJob(): void {
       const expiredHolds = await findExpiredPendingHolds();
 
       if (expiredHolds.length > 0) {
-        const releasedCount = await releaseExpiredHolds(expiredHolds);
+        const releasedIds = new Set(await releaseExpiredHolds(expiredHolds));
 
-        if (releasedCount > 0) {
-          // Notify each session owner their hold expired
+        if (releasedIds.size > 0) {
+          // Notify each session owner whose hold was actually released
           for (const hold of expiredHolds) {
-            broadcastHoldExpired(hold.id, hold.sessionId);
+            if (releasedIds.has(hold.id)) broadcastHoldExpired(hold.id, hold.sessionId);
           }
 
           // Broadcast updated ticket counts
           await broadcastTicketUpdate();
-          logger.info(`Cleanup job released ${releasedCount} expired holds`);
+          logger.info(`Cleanup job released ${releasedIds.size} expired holds`);
         }
       }
     } catch (err) {
@@ -58,8 +58,10 @@ export function scheduleHoldExpiry(holdId: string, sessionId: string, expiresAt:
   const delay = expiresAt.getTime() - Date.now();
   if (delay <= 0) return;
 
-  setTimeout(() => {
+  const timer = setTimeout(() => {
     broadcastHoldExpired(holdId, sessionId);
     logger.debug(`Scheduled expiry notified for hold ${holdId}`);
   }, delay);
+  // Don't keep the process alive (or delay graceful shutdown) for pending notices.
+  timer.unref();
 }

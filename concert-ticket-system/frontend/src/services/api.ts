@@ -87,8 +87,10 @@ export async function lookupTicket(ticketCode: string): Promise<TicketLookupResu
 }
 
 export async function getHoldStatus(holdId: string): Promise<HoldStatus> {
+  // sessionId travels in the x-session-id header (set by the interceptor) so it
+  // doesn't end up in proxy/access logs via the query string.
   const { data } = await api.get<ApiResponse<HoldStatus>>(
-    `/tickets/hold/${holdId}/status?sessionId=${getSessionId()}`,
+    `/tickets/hold/${encodeURIComponent(holdId)}/status`,
   );
   return data.data!;
 }
@@ -105,18 +107,32 @@ export async function processPayment(params: {
   return data.data!;
 }
 
-// Admin key is optional: set VITE_ADMIN_API_KEY in frontend/.env.local to match
-// the server's ADMIN_API_KEY. If neither is set, admin routes are open (dev mode).
-const ADMIN_KEY = import.meta.env.VITE_ADMIN_API_KEY as string | undefined;
-const adminHeaders = ADMIN_KEY ? { 'x-admin-key': ADMIN_KEY } : {};
+// The admin key is entered on the admin page and kept only in this tab's
+// sessionStorage. It must never be baked into the bundle (VITE_* variables are
+// public: anyone can read them from the shipped JavaScript).
+const ADMIN_KEY_STORAGE = 'concert_admin_key';
+
+export function getAdminKey(): string {
+  return sessionStorage.getItem(ADMIN_KEY_STORAGE) ?? '';
+}
+
+export function setAdminKey(key: string): void {
+  if (key) sessionStorage.setItem(ADMIN_KEY_STORAGE, key);
+  else sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+}
+
+function adminHeaders(): Record<string, string> {
+  const key = getAdminKey();
+  return key ? { 'x-admin-key': key } : {};
+}
 
 export async function fetchAdminStats(): Promise<AdminStats> {
-  const { data } = await api.get<ApiResponse<AdminStats>>('/admin/stats', { headers: adminHeaders });
+  const { data } = await api.get<ApiResponse<AdminStats>>('/admin/stats', { headers: adminHeaders() });
   return data.data!;
 }
 
 export async function fetchActiveHolds(): Promise<ActiveHold[]> {
-  const { data } = await api.get<ApiResponse<ActiveHold[]>>('/admin/holds', { headers: adminHeaders });
+  const { data } = await api.get<ApiResponse<ActiveHold[]>>('/admin/holds', { headers: adminHeaders() });
   return data.data!;
 }
 
@@ -127,7 +143,7 @@ export async function addTicketSlots(
   const { data } = await api.post<ApiResponse<AddSlotsResponse>>(
     `/admin/ticket-types/${ticketTypeId}/slots`,
     { additionalSlots },
-    { headers: adminHeaders },
+    { headers: adminHeaders() },
   );
   return data.data!;
 }

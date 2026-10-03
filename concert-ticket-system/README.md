@@ -35,6 +35,8 @@ docker-compose logs -f backend
 
 > Backend có healthcheck (`/health`); frontend chỉ khởi động sau khi backend `healthy`.
 > Lần đầu chạy, backend tự `prisma db push` + seed 500 vé rồi mới `npm start`.
+> Các lần khởi động sau seed sẽ **bỏ qua** nếu đã có dữ liệu (đặt `SEED_FORCE=true` để seed lại từ đầu).
+> Admin Dashboard yêu cầu admin key: mặc định `change-me-admin-key`, đổi bằng file `.env` cạnh `docker-compose.yml` (`ADMIN_API_KEY=...`).
 
 ### Cách 2: Chạy Local (Development)
 
@@ -233,7 +235,7 @@ backend/src/
 
 **WebSocket Events:**
 - `ticket_count_updated` → Cập nhật số vé real-time
-- `hold_expired` → Thông báo hold đã hết hạn
+- `hold_expired` → Thông báo hold đã hết hạn (chỉ gửi tới room riêng của session sở hữu hold; client gửi `auth: { sessionId }` khi kết nối)
 
 ---
 
@@ -243,8 +245,9 @@ backend/src/
 cd backend && npm test
 ```
 
-**26 tests** trên 3 suite:
-- `ticketService.test.ts` - Hold logic, payment, batched expired-hold cleanup, gộp tồn kho theo loại vé
+**36 tests** trên 4 suite:
+- `ticketService.test.ts` - Hold logic, payment, manual release, batched expired-hold cleanup, chống trả kho 2 lần khi race
+- `adminAuth.test.ts` - Admin key, fail-closed ở production
 - `AppError.test.ts` - Error class hierarchy và HTTP status codes
 - `redisLock.test.ts` - Lock acquire/release, retry logic, race condition simulation, Redis-down scenario
 
@@ -274,15 +277,39 @@ cd backend && npm test
 |------|----------|----------|-------|
 | `DATABASE_URL` | ✅ | — | PostgreSQL connection string |
 | `REDIS_URL` | | `redis://localhost:6379` | Redis connection string |
-| `JWT_SECRET` | ✅ | — | Tối thiểu 16 ký tự |
+| `JWT_SECRET` | | — | Chưa dùng; giữ tùy chọn để tương thích |
 | `HOLD_DURATION_MINUTES` | | `5` | Thời gian giữ vé (phút) |
 | `FRONTEND_URL` | | `http://localhost:5173` | CORS origin |
-| `ADMIN_API_KEY` | | _(không bảo vệ)_ | Key bảo vệ `/api/admin/*`; gửi qua header `x-admin-key` |
+| `ADMIN_API_KEY` | ✅ (production) | _(dev: không bảo vệ)_ | Key bảo vệ `/api/admin/*`; gửi qua header `x-admin-key`. Production không set → admin bị khóa |
 | `RATE_LIMIT_MAX` | | `60` | Số request tối đa/phút/IP toàn cục |
+| `TRUST_PROXY_HOPS` | | `1` | Số reverse proxy phía trước (nginx = 1, gọi trực tiếp = 0) để rate limit theo IP thật |
+| `SEED_FORCE` | | `false` | `true` → seed xóa và tạo lại dữ liệu kể cả khi đã có |
 
 ---
 
 ## 📋 Nhật Ký Cập Nhật
+
+### 03/10/2026 — Deep scan: sửa lỗi tồn kho, bảo mật và vận hành
+
+| # | Vị trí | Lỗi | Mức độ |
+|---|--------|-----|--------|
+| 1 | `docker-compose.yml`, `seed.ts` | Seed chạy mỗi lần container khởi động và `deleteMany()` toàn bộ → restart là **mất hết vé đã bán** | CRITICAL |
+| 2 | `socketService.ts` | `hold_expired` broadcast `sessionId` tới **mọi** client — sessionId là credential duy nhất để thanh toán/hủy hold → ai cũng có thể hủy/chiếm hold người khác | CRITICAL |
+| 3 | `api.ts` (`VITE_ADMIN_API_KEY`) | Admin key bị đóng gói vào bundle JS công khai | CRITICAL |
+| 4 | `ticketService.ts` / `ticketRepository.ts` | `releaseHold`/`expireHold` không điều kiện + cleanup cộng kho theo danh sách đọc trước → hủy trùng (beacon + nút), cleanup chồng nhau, hoặc payment/cleanup race đều **cộng kho 2 lần → bán vượt số vé** | CRITICAL |
+| 5 | `confirmHold` | Không kiểm tra `expiresAt` → có thể thanh toán hold đã hết hạn và đang được cleanup trả kho | HIGH |
+| 6 | `app.ts`, `nginx.conf` | Không `trust proxy` → mọi user chung IP của nginx → rate limit 60 req/phút cho **toàn hệ thống** | HIGH |
+| 7 | `rateLimiter.ts` | Hold limiter key theo header `x-session-id` do client tự đặt → bypass bằng cách đổi header | HIGH |
+| 8 | `adminAuth.ts` | Không set key → admin mở cả ở production; so sánh không constant-time; CORS thiếu `x-admin-key` | HIGH |
+| 9 | `Dockerfile` | `prisma` CLI là devDependency → `npx prisma db push` trong image tải bản mới nhất từ mạng lúc chạy | HIGH |
+| 10 | `BookingPage.tsx` | React StrictMode (dev) chạy cleanup ngay khi mount → hold bị release lập tức; reload trang vẫn hiển thị hold đã bị release | HIGH |
+| 11 | `session.ts` | sessionId sinh bằng `Date.now()+Math.random()` → đoán được; đổi sang `crypto.randomUUID()` | MEDIUM |
+| 12 | `holdTicket` | Kiểm tra hold trùng nằm ngoài lock → 2 request cùng session tạo 2 hold; không kiểm tra event `isActive` | MEDIUM |
+| 13 | `getAdminStats` | `soldQuantity` = total − available − hold → tính sai khi có hold hết hạn chưa dọn; nay tính từ bảng tickets | MEDIUM |
+| 14 | `errorHandler.ts` | JSON lỗi / body quá lớn → 500; update id không tồn tại → 500 | MEDIUM |
+| 15 | `server.ts` | `server.close()` không đóng websocket → shutdown luôn bị ép sau 10s | LOW |
+| 16 | Hold status | sessionId truyền qua query string → lọt vào access log; nay qua header | LOW |
+| 17 | `package.json` | Gỡ dependency không dùng: `bcryptjs`, `bull`, `redis`, `redlock`, `uuid`; `JWT_SECRET` không còn bắt buộc | LOW |
 
 ### 01/07/2026 — Sửa lỗi & tăng cường khả năng chịu tải
 

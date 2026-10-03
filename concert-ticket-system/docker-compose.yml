@@ -43,10 +43,14 @@ services:
       PORT: 3000
       DATABASE_URL: postgresql://postgres:password@postgres:5432/concert_tickets
       REDIS_URL: redis://redis:6379
-      JWT_SECRET: prod-secret-key-change-this-in-real-production
       HOLD_DURATION_MINUTES: 5
       FRONTEND_URL: http://localhost:5173
       RATE_LIMIT_MAX: '10000'
+      # Admin routes fail closed in production without a key. Override via a .env file
+      # next to docker-compose.yml (ADMIN_API_KEY=...) and enter it on the /admin page.
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-change-me-admin-key}
+      # nginx in the frontend container is the single proxy hop
+      TRUST_PROXY_HOPS: 1
     depends_on:
       postgres:
         condition: service_healthy

@@ -3,6 +3,14 @@ import { PrismaClient } from '@prisma/client';
 const prisma = new PrismaClient();
 
 async function main() {
+  // This runs on every container start (see docker-compose.yml). Never wipe
+  // existing orders unless explicitly requested with SEED_FORCE=true.
+  const force = process.env.SEED_FORCE === 'true';
+  if (!force && (await prisma.event.count()) > 0) {
+    console.log('Database already seeded, skipping (set SEED_FORCE=true to reseed).');
+    return;
+  }
+
   console.log('Seeding database...');
 
   // Clear existing data

@@ -12,7 +12,8 @@ interface TicketCardProps {
 export function TicketCard({ ticket, onHold, isLoading }: TicketCardProps) {
   const [quantity, setQuantity] = useState(1);
 
-  const availabilityPercent = (ticket.availableQuantity / ticket.totalQuantity) * 100;
+  const availabilityPercent =
+    ticket.totalQuantity > 0 ? (ticket.availableQuantity / ticket.totalQuantity) * 100 : 0;
   const isLowStock = ticket.availableQuantity > 0 && ticket.availableQuantity <= 20;
 
   function handleSubmit() {

@@ -63,42 +63,61 @@ export async function findActiveHoldBySession(sessionId: string, ticketTypeId: s
   });
 }
 
-export async function expireHold(holdId: string, tx?: Prisma.TransactionClient) {
-  const client = tx ?? prisma;
-  return client.ticketHold.update({
-    where: { id: holdId },
-    data: { status: HoldStatus.EXPIRED, releasedAt: new Date() },
-  });
-}
-
-// Expire many holds in a single statement. Filtered by status=PENDING so it stays
-// idempotent if two cleanup passes ever overlap.
-export async function batchExpireHolds(
-  holdIds: string[],
-  tx?: Prisma.TransactionClient,
-): Promise<number> {
+// Every PENDING → terminal transition below is conditional on status=PENDING.
+// Callers must only return inventory when the transition actually happened
+// (count/rows > 0); otherwise two concurrent paths (cleanup job, manual release,
+// payment-time expiry) could each increment availableQuantity for the same hold.
+export async function expireHold(holdId: string, tx?: Prisma.TransactionClient): Promise<number> {
   const client = tx ?? prisma;
   const result = await client.ticketHold.updateMany({
-    where: { id: { in: holdIds }, status: HoldStatus.PENDING },
+    where: { id: holdId, status: HoldStatus.PENDING },
     data: { status: HoldStatus.EXPIRED, releasedAt: new Date() },
   });
   return result.count;
 }
 
+export interface ReleasedHoldRow {
+  id: string;
+  ticketTypeId: string;
+  quantity: number;
+}
+
+// Expire many holds in a single statement and return exactly the rows that
+// transitioned, so inventory is returned only for those (idempotent under
+// overlapping cleanup passes, multiple instances, or a concurrent payment).
+export async function batchExpireHolds(
+  holdIds: string[],
+  tx?: Prisma.TransactionClient,
+): Promise<ReleasedHoldRow[]> {
+  if (holdIds.length === 0) return [];
+  const client = tx ?? prisma;
+  return client.$queryRaw<ReleasedHoldRow[]>`
+    UPDATE "ticket_holds"
+    SET "status" = 'EXPIRED', "releasedAt" = NOW(), "updatedAt" = NOW()
+    WHERE "id" IN (${Prisma.join(holdIds)})
+      AND "status" = 'PENDING'
+      AND "expiresAt" < NOW()
+    RETURNING "id", "ticketTypeId", "quantity"
+  `;
+}
+
 export async function confirmHold(holdId: string, tx: Prisma.TransactionClient): Promise<number> {
+  // expiresAt guard closes the window between the service's expiry check and
+  // this write, during which the cleanup job could release the same hold.
   const result = await tx.ticketHold.updateMany({
-    where: { id: holdId, status: HoldStatus.PENDING },
+    where: { id: holdId, status: HoldStatus.PENDING, expiresAt: { gt: new Date() } },
     data: { status: HoldStatus.CONFIRMED, confirmedAt: new Date() },
   });
   return result.count;
 }
 
-export async function releaseHold(holdId: string, tx?: Prisma.TransactionClient) {
+export async function releaseHold(holdId: string, tx?: Prisma.TransactionClient): Promise<number> {
   const client = tx ?? prisma;
-  return client.ticketHold.update({
-    where: { id: holdId },
+  const result = await client.ticketHold.updateMany({
+    where: { id: holdId, status: HoldStatus.PENDING },
     data: { status: HoldStatus.RELEASED, releasedAt: new Date() },
   });
+  return result.count;
 }
 
 export async function findExpiredPendingHolds() {
@@ -128,6 +147,7 @@ export async function findActiveHolds() {
     },
     include: { ticketType: { include: { event: true } } },
     orderBy: { createdAt: 'desc' },
+    take: 500,
   });
 }
 
@@ -179,6 +199,7 @@ interface AdminStatsResult {
     totalQuantity: number;
     availableQuantity: number;
     holdQuantity: number;
+    soldQuantity: number;
   }>;
 }
 
@@ -194,8 +215,9 @@ export async function getAdminStats(): Promise<AdminStatsResult> {
 
   const now = new Date(nowMs);
 
-  const [ticketSummary, activeHolds, holdsByType, ticketTypes] = await prisma.$transaction([
+  const [ticketSummary, activeHolds, holdsByType, soldByType, ticketTypes] = await prisma.$transaction([
     prisma.ticket.aggregate({
+      where: { status: 'SOLD' },
       _sum: { quantity: true, totalAmount: true },
       _count: true,
     }),
@@ -205,6 +227,12 @@ export async function getAdminStats(): Promise<AdminStatsResult> {
     prisma.ticketHold.groupBy({
       by: ['ticketTypeId'],
       where: { status: HoldStatus.PENDING, expiresAt: { gt: now } },
+      _sum: { quantity: true },
+      orderBy: { ticketTypeId: 'asc' },
+    }),
+    prisma.ticket.groupBy({
+      by: ['ticketTypeId'],
+      where: { status: 'SOLD' },
       _sum: { quantity: true },
       orderBy: { ticketTypeId: 'asc' },
     }),
@@ -223,6 +251,10 @@ export async function getAdminStats(): Promise<AdminStatsResult> {
     holdsByType.map((h) => [h.ticketTypeId, h._sum?.quantity ?? 0]),
   );
 
+  const soldQuantityByType = new Map(
+    soldByType.map((t) => [t.ticketTypeId, t._sum?.quantity ?? 0]),
+  );
+
   const result: AdminStatsResult = {
     totalTicketsSold: ticketSummary._sum.quantity ?? 0,
     totalTransactions: ticketSummary._count,
@@ -231,6 +263,7 @@ export async function getAdminStats(): Promise<AdminStatsResult> {
     ticketTypes: ticketTypes.map((tt) => ({
       ...tt,
       holdQuantity: holdQuantityByType.get(tt.id) ?? 0,
+      soldQuantity: soldQuantityByType.get(tt.id) ?? 0,
     })),
   };
 

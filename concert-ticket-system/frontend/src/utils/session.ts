@@ -9,6 +9,12 @@ export function getSessionId(): string {
   return sessionId;
 }
 
+// The session id is the only credential for paying/releasing a hold, so it
+// must be unguessable: use the CSPRNG rather than Date.now() + Math.random().
 function generateSessionId(): string {
-  return `sess_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
+  if (typeof crypto.randomUUID === 'function') {
+    return `sess_${crypto.randomUUID()}`;
+  }
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return `sess_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
 }

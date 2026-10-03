@@ -47,23 +47,25 @@ export async function holdTicket(input: HoldTicketInput) {
     throw new ValidationError('Số lượng vé phải từ 1 đến 4');
   }
 
-  // Check for existing active hold from same session for same ticket type
-  const existingHold = await findActiveHoldBySession(sessionId, ticketTypeId);
-  if (existingHold) {
-    throw new ConflictError('Bạn đang có vé đang giữ cho loại vé này. Vui lòng hoàn tất thanh toán.');
-  }
-
   // Use Redis distributed lock to prevent concurrent hold requests for same ticket type
   // This is the application-layer defense (first line)
   // The atomic SQL UPDATE is the database-layer defense (second line)
   return withLock(`ticket-type:${ticketTypeId}`, async () => {
+    // Checked inside the lock so two concurrent requests from the same session
+    // cannot both pass and create duplicate holds.
+    const existingHold = await findActiveHoldBySession(sessionId, ticketTypeId);
+    if (existingHold) {
+      throw new ConflictError('Bạn đang có vé đang giữ cho loại vé này. Vui lòng hoàn tất thanh toán.');
+    }
+
     return prisma.$transaction(async (tx) => {
       // Verify ticket type exists and has enough quantity
       const ticketType = await tx.ticketType.findUnique({
         where: { id: ticketTypeId },
+        include: { event: { select: { isActive: true } } },
       });
 
-      if (!ticketType) {
+      if (!ticketType || !ticketType.event.isActive) {
         throw new NotFoundError('Loại vé');
       }
 
@@ -113,8 +115,11 @@ export async function processPayment(input: PaymentInput) {
   if (new Date() > hold.expiresAt) {
     // Auto-expire and release
     await prisma.$transaction(async (tx) => {
-      await expireHold(holdId, tx);
-      await incrementAvailableQuantity(hold.ticketTypeId, hold.quantity, tx);
+      // Only return inventory if we performed the transition; the cleanup job
+      // may already have expired this hold.
+      if ((await expireHold(holdId, tx)) === 1) {
+        await incrementAvailableQuantity(hold.ticketTypeId, hold.quantity, tx);
+      }
     });
     throw new HoldExpiredError();
   }
@@ -123,7 +128,12 @@ export async function processPayment(input: PaymentInput) {
   const ticket = await prisma.$transaction(async (tx) => {
     const confirmed = await confirmHold(holdId, tx);
     if (confirmed === 0) {
-      throw new ConflictError('Vé này đã được thanh toán rồi.');
+      // Lost a race: hold was paid, released or expired after our read.
+      const current = await tx.ticketHold.findUnique({ where: { id: holdId }, select: { status: true } });
+      if (current?.status === 'CONFIRMED') {
+        throw new ConflictError('Vé này đã được thanh toán rồi.');
+      }
+      throw new HoldExpiredError();
     }
 
     const priceAtSale = hold.ticketType.price;
@@ -145,7 +155,7 @@ export async function processPayment(input: PaymentInput) {
     return createdTicket;
   });
 
-  logger.info(`Payment processed: ticketId=${ticket.id}, email=${customerEmail}`);
+  logger.info(`Payment processed: ticketId=${ticket.id}, holdId=${holdId}`);
   return ticket;
 }
 
@@ -159,37 +169,40 @@ export interface ExpiredHoldInfo {
  * Release expired holds back into inventory in a single batched transaction.
  * Accepts an optional pre-fetched list so callers that already queried expired
  * holds (e.g. the cleanup job) don't pay for a second identical query.
+ * Returns the ids of the holds that were actually released.
  */
-export async function releaseExpiredHolds(prefetched?: ExpiredHoldInfo[]): Promise<number> {
+export async function releaseExpiredHolds(prefetched?: ExpiredHoldInfo[]): Promise<string[]> {
   const expiredHolds = prefetched ?? (await findExpiredPendingHolds());
 
-  if (expiredHolds.length === 0) return 0;
-
-  // Aggregate quantity per ticket type so we issue one increment per type
-  // instead of one per hold.
-  const quantityByType = new Map<string, number>();
-  for (const hold of expiredHolds) {
-    quantityByType.set(
-      hold.ticketTypeId,
-      (quantityByType.get(hold.ticketTypeId) ?? 0) + hold.quantity,
-    );
-  }
+  if (expiredHolds.length === 0) return [];
 
   try {
     return await prisma.$transaction(async (tx) => {
-      const expiredCount = await batchExpireHolds(
+      // Only holds that actually transitioned PENDING → EXPIRED in this
+      // statement are returned, so inventory is never returned twice.
+      const released = await batchExpireHolds(
         expiredHolds.map((h) => h.id),
         tx,
       );
+
+      // Aggregate quantity per ticket type so we issue one increment per type
+      // instead of one per hold.
+      const quantityByType = new Map<string, number>();
+      for (const hold of released) {
+        quantityByType.set(
+          hold.ticketTypeId,
+          (quantityByType.get(hold.ticketTypeId) ?? 0) + hold.quantity,
+        );
+      }
       for (const [ticketTypeId, quantity] of quantityByType) {
         await incrementAvailableQuantity(ticketTypeId, quantity, tx);
       }
-      logger.info(`Released ${expiredCount} expired holds back to inventory`);
-      return expiredCount;
+      logger.info(`Released ${released.length} expired holds back to inventory`);
+      return released.map((h) => h.id);
     });
   } catch (err) {
     logger.error('Failed to batch-release expired holds:', err);
-    return 0;
+    return [];
   }
 }
 
@@ -205,7 +218,12 @@ export async function manualReleaseHold(holdId: string, sessionId: string): Prom
   }
 
   await prisma.$transaction(async (tx) => {
-    await releaseHold(holdId, tx);
+    // Conditional transition: a concurrent payment, cleanup or duplicate
+    // release (e.g. beacon + button) must not return inventory twice.
+    const released = await releaseHold(holdId, tx);
+    if (released === 0) {
+      throw new ConflictError('Vé này không còn trong trạng thái chờ.');
+    }
     await incrementAvailableQuantity(hold.ticketTypeId, hold.quantity, tx);
   });
 

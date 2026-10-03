@@ -1,11 +1,12 @@
 import { createContext, useContext, useEffect, useRef, useState, useCallback, ReactNode } from 'react';
 import { io, Socket } from 'socket.io-client';
 import type { TicketCountUpdate } from '../types';
+import { getSessionId } from '../utils/session';
 
 interface SocketContextValue {
   isConnected: boolean;
   latestTicketCounts: TicketCountUpdate | null;
-  onHoldExpired: (callback: (data: { holdId: string; sessionId: string }) => void) => () => void;
+  onHoldExpired: (callback: (data: { holdId: string }) => void) => () => void;
 }
 
 const SocketContext = createContext<SocketContextValue | null>(null);
@@ -17,6 +18,9 @@ export function SocketProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const socket = io('/', {
+      // Server puts this socket in a private room so hold-expiry notices are
+      // delivered only to the session that owns the hold.
+      auth: { sessionId: getSessionId() },
       transports: ['websocket', 'polling'],
       reconnectionAttempts: 5,
       reconnectionDelay: 1000,
@@ -36,7 +40,7 @@ export function SocketProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const onHoldExpired = useCallback(
-    (callback: (data: { holdId: string; sessionId: string }) => void) => {
+    (callback: (data: { holdId: string }) => void) => {
       const socket = socketRef.current;
       if (!socket) return () => {};
       socket.on('hold_expired', callback);

@@ -4,9 +4,8 @@ import { CheckCircle, ArrowLeft, AlertTriangle, Ticket } from 'lucide-react';
 import { CountdownTimer } from '../components/CountdownTimer';
 import { PaymentForm } from '../components/PaymentForm';
 import { ConnectionStatus } from '../components/ConnectionStatus';
-import { releaseHold, releaseHoldBeacon } from '../services/api';
+import { getHoldStatus, releaseHold, releaseHoldBeacon } from '../services/api';
 import { useSocket } from '../contexts/SocketContext';
-import { getSessionId } from '../utils/session';
 import { formatDate } from '../utils/format';
 import type { HoldResponse, PaymentResponse } from '../types';
 
@@ -29,6 +28,7 @@ export function BookingPage() {
   // close/navigate-away cleanup reads current values without re-subscribing.
   const stepRef = useRef(pageState.step);
   const releasedRef = useRef(false);
+  const pendingReleaseRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     stepRef.current = pageState.step;
   }, [pageState]);
@@ -39,9 +39,10 @@ export function BookingPage() {
       return;
     }
 
-    // Listen for server-side hold expiry notification
-    const unsubscribe = onHoldExpired(({ holdId, sessionId }) => {
-      if (holdId === hold.holdId && sessionId === getSessionId()) {
+    // Listen for server-side hold expiry notification (delivered only to this
+    // session's private room). Ignore it once payment has succeeded.
+    const unsubscribe = onHoldExpired(({ holdId }) => {
+      if (holdId === hold.holdId && stepRef.current !== 'success') {
         setPageState({ step: 'expired' });
       }
     });
@@ -49,13 +50,44 @@ export function BookingPage() {
     return unsubscribe;
   }, [hold, onHoldExpired, navigate]);
 
+  // history state survives a page reload, but the hold may have been released
+  // (beforeunload beacon) or expired meanwhile — verify with the server.
+  useEffect(() => {
+    if (!hold) return;
+    let cancelled = false;
+    getHoldStatus(hold.holdId)
+      .then((status) => {
+        if (cancelled || stepRef.current === 'success') return;
+        if (status.status !== 'PENDING' || status.isExpired) {
+          releasedRef.current = true;
+          setPageState({ step: 'expired' });
+        }
+      })
+      .catch(() => {
+        // Network hiccup: keep the page; payment will report the real state.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hold]);
+
   // Free the held ticket immediately if the user closes the tab or navigates
   // away while still on the payment step (instead of waiting 5 min for expiry).
   useEffect(() => {
     if (!hold) return;
 
+    // React StrictMode (dev) runs effect → cleanup → effect on mount. Defer the
+    // unmount release by a tick and cancel it if the effect re-runs, otherwise
+    // the hold would be released the instant the page opens.
+    if (pendingReleaseRef.current) {
+      clearTimeout(pendingReleaseRef.current);
+      pendingReleaseRef.current = null;
+    }
+
     const releaseIfPending = () => {
-      if (stepRef.current === 'payment' && !releasedRef.current) {
+      // 'error' is a failed payment attempt: the hold is still PENDING.
+      const step = stepRef.current;
+      if ((step === 'payment' || step === 'error') && !releasedRef.current) {
         releasedRef.current = true;
         releaseHoldBeacon(hold.holdId);
       }
@@ -64,14 +96,14 @@ export function BookingPage() {
     window.addEventListener('beforeunload', releaseIfPending);
     return () => {
       window.removeEventListener('beforeunload', releaseIfPending);
-      releaseIfPending();
+      pendingReleaseRef.current = setTimeout(releaseIfPending, 0);
     };
   }, [hold]);
 
   if (!hold) return null;
 
   async function handleCancel() {
-    if (isReleasing || pageState.step !== 'payment') return;
+    if (isReleasing || (pageState.step !== 'payment' && pageState.step !== 'error')) return;
     setIsReleasing(true);
     releasedRef.current = true; // prevent the unmount cleanup from releasing again
     try {

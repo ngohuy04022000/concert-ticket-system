@@ -21,7 +21,8 @@ export const holdRateLimiter = rateLimit({
   max: 5,
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: (req) => (req.headers['x-session-id'] as string) || req.ip || 'unknown',
+  // Keyed by client IP (default). The x-session-id header is client-controlled,
+  // so keying on it let anyone bypass the limit by rotating the header.
   message: {
     success: false,
     error: {
