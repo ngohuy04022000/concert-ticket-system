@@ -120,7 +120,7 @@ npm run test:coverage # Với coverage report
 const result = await client.set(lockKey, lockValue, 'PX', LOCK_TTL_MS, 'NX');
 ```
 - Serialize concurrent requests cho cùng 1 loại vé
-- Nếu lock fail → retry 3 lần với exponential backoff
+- Nếu lock fail → thử tối đa 8 lần với exponential backoff + jitter
 - Lock TTL 10 giây đảm bảo không deadlock
 - Release bằng Lua script (check-and-delete) → không xóa nhầm lock của process khác
 
