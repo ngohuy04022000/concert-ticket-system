@@ -7,7 +7,7 @@
 
 ## 📋 Mô Tả Dự Án
 
-Hệ thống đặt vé concert giải quyết bài toán high-concurrency: **500 vé** cho **5.000 người dùng** đồng thời, chống overselling, với trải nghiệm real-time mượt mà.
+Hệ thống đặt vé concert giải quyết bài toán high-concurrency: mục tiêu thiết kế là **500 vé** cho **5.000 người dùng** (chưa thử với 5.000 kết nối cùng lúc), chống overselling, với trải nghiệm real-time mượt mà.
 
 ---
 
@@ -140,7 +140,7 @@ return result.count === 1; // count === 0 → hết vé / thua race
 - Trả về số row affected: nếu = 0 → sold out
 
 > **Đã kiểm chứng bằng load test thực tế (01/07/2026):**
-> 5.000 users đồng thời gửi request hold VIP Diamond (50 vé) →
+> 5.000 request hold VIP Diamond (50 vé), gửi theo batch 100 request đồng thời →
 > đúng **50 hold thành công**, 4.950 trả về SOLD\_OUT (409), `availableQuantity` chạm đúng **0, không bao giờ âm**,
 > `avail + held + sold = 50/50` — kế toán hoàn toàn chính xác.
 
@@ -222,7 +222,7 @@ backend/src/
 | Method | Endpoint | Mô tả |
 |--------|----------|-------|
 | GET | `/api/events/active` | Lấy thông tin sự kiện + số vé còn lại |
-| POST | `/api/tickets/hold` | Giữ vé (5 phút) — rate limit 5 req/phút/session |
+| POST | `/api/tickets/hold` | Giữ vé (5 phút) — rate limit 5 req/phút/IP |
 | POST | `/api/tickets/release` | Hủy giữ vé (cũng dùng cho sendBeacon) |
 | GET | `/api/tickets/hold/:id/status` | Kiểm tra trạng thái giữ vé |
 | GET | `/api/tickets/lookup/:ticketCode` | Tra cứu vé đã mua theo mã |
@@ -367,11 +367,11 @@ Thêm `requireAdminKey` middleware cho tất cả `/api/admin/*` routes. Khi `AD
 
 ---
 
-#### ✅ Kết quả Load Test — 5.000 Users Đồng Thời
+#### ✅ Kết quả Load Test — 5.000 Request, Batch 100
 
 ```
 Mục tiêu : VIP Diamond — 50 vé có sẵn
-Users    : 5.000 | Batch: 100 concurrent | Thời gian: 57.9 giây
+Requests : 5.000 | Batch: 100 concurrent | Thời gian: 57.9 giây
 
 201 Hold success       :   50  ← đúng bằng số vé có sẵn
 409 Sold out           : 4950  ← từ chối chính xác
@@ -388,5 +388,8 @@ KIỂM TRA TÍNH TOÀN VẸN
   avail + held + sold = total     : PASS (50/50)
 ```
 
-**Kết luận:** Redis distributed lock + PostgreSQL atomic UPDATE hoạt động đúng dưới tải cao.
+> Lần đo này chạy ngày 01/07/2026, khi hold limiter còn tính theo session. Hiện limiter tính theo IP,
+> nên chạy lại từ một máy sẽ nhận 429 nếu không nới giới hạn.
+
+**Kết luận:** Redis distributed lock + PostgreSQL atomic UPDATE hoạt động đúng ở mức 100 request đồng thời.
 Không có overselling, không có vé bị mất, kế toán tồn kho hoàn toàn chính xác.
